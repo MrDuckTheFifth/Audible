@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace Audible {
     public enum AudioPackSettings {
@@ -44,8 +45,10 @@ namespace Audible {
 
         public List<string> GetClips(bool awayFromPlayers) {
             List<string> away = AllClips[AudioPackSettings.AwayFromPlayers];
+
             if (awayFromPlayers && away.Count > 0)
-                return away;
+                // get both
+                return away.Concat(AllClips[AudioPackSettings.None]).ToList();
 
             return AllClips[AudioPackSettings.None];
         }
