@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Point this at your A Township Tale install (the folder with "A Township Tale.exe" and MelonLoader in it). -->
+    <GamePath>C:\Games\Alta\A Township Tale</GamePath>
+    <ManagedPath>$(GamePath)\A Township Tale_Data\Managed</ManagedPath>
+
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Audible</AssemblyName>
+    <RootNamespace>Audible</RootNamespace>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <DebugType>none</DebugType>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="0Harmony">
+      <HintPath>..\..\..\..\..\..\..\Games\Alta\A Township Tale\MelonLoader\net35\0Harmony.dll</HintPath>
+    </Reference>
+    <Reference Include="MelonLoader"><HintPath>$(GamePath)\MelonLoader\net35\MelonLoader.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Root.Township"><HintPath>$(ManagedPath)\Root.Township.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Alta.IO"><HintPath>$(ManagedPath)\Alta.IO.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Alta.Build"><HintPath>$(ManagedPath)\Alta.Build.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(ManagedPath)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Audible.bnk" LogicalName="Audible.Audible.bnk" />
+  </ItemGroup>
+
+  <!-- Build copies the DLL straight into the game's Mods folder. -->
+  <Target Name="CopyToGame" AfterTargets="Build" Condition="'$(CopyToGame)' != 'false' And Exists('$(GamePath)\Mods')">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GamePath)\Mods" />
+  </Target>
+</Project>
