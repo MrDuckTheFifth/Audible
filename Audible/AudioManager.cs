@@ -8,9 +8,6 @@ namespace Audible {
         private const float RepostSeconds = 5f;
         private const float StallSeconds = 2f;
 
-        // Gap between tracks. Move these into Settings if you want them configurable.
-        private const float MinDelayMinutes = 10f;
-        private const float MaxDelayMinutes = 20f;
         // Seconds before the gap ends at which the next file starts loading, so it is ready on time.
         private const float PreloadSeconds = 10f;
         // How long a track may report zero voices right after starting before it counts as ended.
@@ -18,7 +15,7 @@ namespace Audible {
 
         private readonly AudioLoader loader;
         private readonly AudioMixer mixer = new AudioMixer();
-        private readonly AmbienceEnviornmentDetector detector = new AmbienceEnviornmentDetector();
+        internal readonly AmbienceEnviornmentDetector detector = new AmbienceEnviornmentDetector();
         private readonly AkAudioInputManager.AudioSamplesDelegate samplesDelegate;
         private readonly AkAudioInputManager.AudioFormatDelegate formatDelegate;
         private readonly System.Random random = new System.Random();
@@ -32,7 +29,8 @@ namespace Audible {
         private long lastReads = -1;
         private float readsChangedAt;
         private float nextStallLog;
-        private bool reportedChannels;
+
+        const float fade = 2f;
 
         private AkAudioListener boundListener;
         private bool hasBoundListener;
@@ -45,34 +43,119 @@ namespace Audible {
         private float nextTrim;
         private float nextDebugLog;
 
-        // Time (Time.unscaledTime) at which the next track is allowed to start, and when the current one began.
         private float nextPlayAt;
         private float trackStartedAt;
 
         public bool isPlaying;
 
-        // Player just joined, so we load audio after one minute instead for the first track.
-        static bool isInitial = true;
+        // Player just joined, so the first track uses InitialWaitTime instead of the full gap.
+        bool isInitial = true;
 
         public AudioManager(AudioLoader loader) {
             this.loader = loader;
+
             samplesDelegate = mixer.ProvideSamples;
             formatDelegate = mixer.ProvideFormat;
+
+            detector.Changed += MarkAmbienceDirty;
+
+            // Everything RefreshAmbienceSet reads besides the detector.
+            Settings.Enabled.OnEntryValueChanged.Subscribe(OnBoolSettingChanged);
+            Settings.IncludeRegularPacksWhenAway.OnEntryValueChanged.Subscribe(OnBoolSettingChanged);
+            Settings.Volume.OnEntryValueChanged.Subscribe(OnVolumeChanged);
+
+            Rebind();
         }
 
+        private bool setDirty = true;   // true so the first Update picks a set
+        private bool volumeDirty;
+        private float nextTickAt;
+
+        public void MarkAmbienceDirty() => setDirty = true;
+
+        private void OnBoolSettingChanged(bool oldValue, bool newValue) => setDirty = true;
+        private void OnVolumeChanged(float oldValue, float newValue) => volumeDirty = true;
+
         public void Update() {
-            // No Wwise (main menu still booting, or a dedicated server): nothing to do yet.
             if (!AudibleBank.EnsureLoaded())
                 return;
 
-            detector.Update();
+            // A respawn, the customizer or a cave teleporter can replace the listener at any time.
+            Rebind();
+
             EnsureStream();
-            RebindIfListenerChanged();
-            ApplyVolume();
-            ChooseAmbience();
-            ReportChannels();
+
+            if (volumeDirty) {
+                volumeDirty = false;
+                ApplyVolume();
+            }
+
+            // Raises Changed (and so sets setDirty) only when something the set depends on changed.
+            detector.Poll();
+
+            if (setDirty) {
+                setDirty = false;
+                RefreshAmbienceSet();
+                nextTickAt = 0f;
+            }
+
+            if (Time.unscaledTime >= nextTickAt)
+                TickPlayback();
+
             TrimLoadedClips();
+
             DebugLog();
+        }
+
+        private void TickPlayback() {
+            if (currentSet == null) {
+                nextTickAt = float.MaxValue;
+                return;
+            }
+
+            float now = Time.unscaledTime;
+
+            if (isPlaying) {
+                UpdateCurrentTrack(fade);
+
+                if (isPlaying) {
+                    // Wake exactly when the fade should start, but check at least once a second for a vanished voice.
+                    float untilFade = (float)(mixer.SecondsLeftInCurrent() - fade);
+                    nextTickAt = now + Mathf.Clamp(untilFade, 0f, 1f);
+                }
+                else {
+                    nextTickAt = 0f; // just entered the gap, schedule from the new nextPlayAt next frame
+                }
+
+                return;
+            }
+
+            float preloadAt = nextPlayAt - PreloadSeconds;
+
+            if (now < preloadAt) {
+                nextTickAt = preloadAt;
+                return;
+            }
+
+            if (nextPath != null)
+                loader.GetClip(nextPath);
+
+            if (now < nextPlayAt) {
+                nextTickAt = nextPlayAt;
+                return;
+            }
+
+            if (nextPath == null)
+                nextPath = PickClip(currentSet, null);
+
+            if (nextPath == null) {
+                ScheduleNext(); nextTickAt = 0f;
+                return;
+            }
+
+            TryStart(nextPath, fade);
+
+            nextTickAt = isPlaying ? 0f : now + 0.25f; // clip still loading
         }
 
         private void EnsureStream() {
@@ -86,6 +169,7 @@ namespace Audible {
 
                 playingId = 0;
                 appliedVolume = -1f;
+                ApplyVolume();
             }
 
             if (playingId == 0) {
@@ -145,10 +229,7 @@ namespace Audible {
             Post();
         }
 
-        // Joining a world, dying, the character customizer and cave teleporters rebuild the player rig and its
-        // Wwise listener. An emitter keeps the listeners it saw when it was created, so a stream started before
-        // that keeps running but nobody hears it. Throw the emitter away and post again on a fresh one.
-        private void RebindIfListenerChanged() {
+        private void Rebind() {
             List<AkAudioListener> listeners = AkAudioListener.DefaultListeners.ListenerList;
             AkAudioListener current = listeners.Count > 0 ? listeners[0] : null;
 
@@ -168,6 +249,9 @@ namespace Audible {
         }
 
         private void ApplyVolume() {
+            if (emitter == null)
+                return;
+
             float volume = Mathf.Clamp(Settings.Volume.Value, 0f, 4f);
 
             if (volume == appliedVolume)
@@ -177,8 +261,9 @@ namespace Audible {
             AkSoundEngine.SetGameObjectOutputBusVolume(emitter, null, volume);
         }
 
-        private void ChooseAmbience() {
-            float fade = Settings.Fade;
+        // Decides which set of clips should be active. Call only when something it reads has changed
+        // (Enabled, InWorld, chunk pack, night, away from players); Update runs it via the dirty flag.
+        private void RefreshAmbienceSet() {
             List<string> wanted = null;
             string description;
 
@@ -188,12 +273,14 @@ namespace Audible {
             else if (!detector.InWorld) {
                 description = "off (not in a world)";
             }
+            else if (!detector.HasPack) {
+                description = "off (area has no pack yet)";
+            }
             else {
-
                 AudioPack pack = loader.AllAudioPacks[detector.valueBasedOnChunk];
                 wanted = pack.GetClips(detector.IsAwayFromPlayers);
 
-                bool away = ReferenceEquals(wanted, pack.AllClips[AudioPackSettings.AwayFromPlayers]);
+                bool away = !ReferenceEquals(wanted, pack.AllClips[AudioPackSettings.None]);
                 description = $"{pack.Name}{(away ? "/Away_From_Players" : "")} ({wanted.Count} file(s))";
 
                 if (wanted.Count == 0) {
@@ -207,50 +294,29 @@ namespace Audible {
                 Main.Log.Msg($"Ambience: {description}");
             }
 
-            if (!ReferenceEquals(wanted, currentSet)) {
-                bool wasActive = currentSet != null;
-                currentSet = wanted;
-
-                if (wanted == null) {
-                    // Left the world / disabled / nothing to play: cut the music and forget the schedule.
-                    mixer.FadeOutAll(fade);
-                    ResetPlayback();
-                    return;
-                }
-
-                // Entering a world (or coming back from an empty set): start a fresh countdown.
-                if (!wasActive)
-                    ScheduleNext();
-
-                // A track that is already playing is allowed to finish; the new set only decides what comes next.
-                nextPath = PickClip(wanted, currentPath);
-            }
-
-            if (currentSet == null)
+            // Same set as before (e.g. night changed but this pack has no night clips): nothing to do.
+            if (ReferenceEquals(wanted, currentSet))
                 return;
 
-            if (isPlaying) {
-                UpdateCurrentTrack(fade);
+            bool wasActive = currentSet != null;
+            currentSet = wanted;
+
+            if (wanted == null) {
+                // Left the world / disabled / nothing to play: cut the music and forget the schedule.
+                mixer.FadeOutAll(fade);
+                ResetPlayback();
+
+                // Next time a set becomes active (joining, rejoining, re-enabling), use the short first wait.
+                isInitial = true;
                 return;
             }
 
-            // Silent gap. Begin loading the next file shortly before it is due.
-            if (nextPath != null && Time.unscaledTime >= nextPlayAt - PreloadSeconds)
-                loader.GetClip(nextPath);
-
-            if (Time.unscaledTime < nextPlayAt)
-                return;
-
-            if (nextPath == null)
-                nextPath = PickClip(currentSet, null);
-
-            // Every file in the set failed to load: try again after another gap.
-            if (nextPath == null) {
+            // Entering a world (or coming back from an empty set): start a fresh countdown.
+            if (!wasActive)
                 ScheduleNext();
-                return;
-            }
 
-            TryStart(nextPath, fade);
+            // A track that is already playing is allowed to finish; the new set only decides what comes next.
+            nextPath = PickClip(wanted, currentPath);
         }
 
         // Once the track is about to end, fade it out and start the silent gap.
@@ -263,11 +329,14 @@ namespace Audible {
 
             mixer.FadeOutAll(fade);
 
+            // Remember what just played so the next pick avoids it.
+            string finished = currentPath;
+
             isPlaying = false;
             currentPath = null;
             ScheduleNext();
 
-            nextPath = PickClip(currentSet, null);
+            nextPath = PickClip(currentSet, finished);
         }
 
         private void TryStart(string path, float fade) {
@@ -292,21 +361,22 @@ namespace Audible {
             }
         }
 
-        // Random delay in [MinDelayMinutes, MaxDelayMinutes], like Minecraft's music timer.
+        // Random delay in [MinWait, MaxWait] minutes, like Minecraft's music timer. Settings are read here,
+        // so changing them while playing applies from the next gap.
         private void ScheduleNext() {
-            float delay = 0;
+            float delay;
 
             if (isInitial) {
                 isInitial = false;
-                delay = 210f;
+                delay = Mathf.Max(0f, Settings.InitialWaitTime.Value) * 60f;
             }
             else {
-                float min = Mathf.Max(0f, MinDelayMinutes) * 60f;
-                float max = Mathf.Max(min, MaxDelayMinutes * 60f);
+                float min = Mathf.Max(0f, Settings.MinWait.Value) * 60f;
+                float max = Mathf.Max(min, Settings.MaxWait.Value * 60f);
                 delay = min + (float)random.NextDouble() * (max - min);
             }
 
-                nextPlayAt = Time.unscaledTime + delay;
+            nextPlayAt = Time.unscaledTime + delay;
             Main.Log.Msg($"Next ambience track in {delay / 60f:0.0} minute(s)");
         }
 
@@ -330,14 +400,6 @@ namespace Audible {
                 return except != null && !loader.HasFailed(except) ? except : null;
 
             return options[random.Next(options.Count)];
-        }
-
-        private void ReportChannels() {
-            if (reportedChannels || mixer.Reads < 50)
-                return;
-
-            reportedChannels = true;
-            Main.Log.Msg(mixer.Stereo ? "Wwise is playing the ambience in stereo" : "Wwise is playing the ambience in mono");
         }
 
         private void TrimLoadedClips() {
@@ -365,6 +427,7 @@ namespace Audible {
             string nearest = detector.NearestPlayerDistance == float.MaxValue ? "none" : $"{detector.NearestPlayerDistance:0} m";
             string playing = currentPath == null ? "-" : Path.GetFileName(currentPath);
             string wait = isPlaying || currentSet == null ? "-" : $"{Mathf.Max(0f, nextPlayAt - Time.unscaledTime):0} s";
+
             Main.Log.Msg($"[status] stream {playingId}, pulls {mixer.Reads}, stereo {mixer.Stereo}, voices {mixer.VoiceCount}, " +
                 $"playing {playing}, next track in {wait}, night {detector.IsNight}, nearest player {nearest}, away {detector.IsAwayFromPlayers}, volume {appliedVolume:0.##}");
         }
@@ -381,10 +444,16 @@ namespace Audible {
 
             emitter = null;
             nextPost = 0f;
-            isInitial = true;
         }
 
         public void Dispose() {
+            detector.Changed -= MarkAmbienceDirty;
+            detector.Dispose();
+
+            Settings.Enabled.OnEntryValueChanged.Unsubscribe(OnBoolSettingChanged);
+            Settings.IncludeRegularPacksWhenAway.OnEntryValueChanged.Unsubscribe(OnBoolSettingChanged);
+            Settings.Volume.OnEntryValueChanged.Unsubscribe(OnVolumeChanged);
+
             DestroyStream();
         }
     }

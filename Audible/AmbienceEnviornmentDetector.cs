@@ -2,115 +2,147 @@ using Alta.Chunks;
 using Alta.Networking.Scripts.Player;
 using System;
 using UnityEngine;
+using ChunkRegion = Alta.FriendLocation.ChunkRegion;
 
 namespace Audible {
-    // Works out where the local player is: in a world at all, day or night, and whether anyone is nearby.
-    public class AmbienceEnviornmentDetector {
+    // Works out where the local player is: in a world at all, which pack fits the area and time of day,
+    // and whether anyone is nearby. Raises Changed only when one of those actually changes, so the
+    // AudioManager can skip choosing a set on every other frame.
+    public class AmbienceEnviornmentDetector : IDisposable {
+        private const float PlayerCheckSeconds = 0.5f;
+
         public bool InWorld { get; private set; }
         public bool IsNight { get; private set; }
         public bool IsAwayFromPlayers { get; private set; } = true;
         public float NearestPlayerDistance { get; private set; } = float.MaxValue;
 
+        // False until the player has been in an area that maps to a pack.
+        public bool HasPack { get; private set; }
+        public AudioPackValue valueBasedOnChunk { get; private set; }
+
+        internal event Action Changed;
+
+        private readonly Func<LocationChunk> getChunk;
+        private readonly Action unsubscribeChunks;
+        private LocationChunk chunk;
         private float nextPlayerCheck;
 
-        public AudioPackValue valueBasedOnChunk;
-
         public AmbienceEnviornmentDetector() {
-            Player.Current.ChunkManager.ChunkChanged += ChunkChanged;
+            var chunks = Player.Current.ChunkManager;
+            chunks.ChunkChanged += ChunkChanged;
+            unsubscribeChunks = () => chunks.ChunkChanged -= ChunkChanged;
+            getChunk = () => chunks.Chunk;
+
             GameTimeManager.NightChanged += NightChanged;
+
+            // The player may already be standing in a chunk (ChunkChanged fired before we subscribed).
+            IsNight = GameTimeManager.IsNight;
+            chunk = getChunk();
+            UpdatePack();
         }
 
-        private void NightChanged(bool IsNight) {
-            ChunkChanged(Player.Current.ChunkManager.Chunk);
-        }
+        // Call every frame. Cheap: a head lookup, plus a player scan twice a second.
+        public void Poll() {
+            bool changed = false;
 
-        // muahahah nobody can stop me
-        private void ChunkChanged(LocationChunk chunk) {
-            switch (chunk.ChunkRegion) {
-                case Alta.FriendLocation.ChunkRegion.archersRefuge:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.blacksmithBuilding:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.carpentryHouse:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.caves:
-                    valueBasedOnChunk = AudioPackValue.Caves_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.cliffs:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Wilds_Nighttime_Ambience : AudioPackValue.Wilds_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.craftingHouse:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.fields:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Wilds_Nighttime_Ambience : AudioPackValue.Wilds_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.glades:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Wilds_Nighttime_Ambience : AudioPackValue.Wilds_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.mountainPass:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Small_Area_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.pond:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Small_Area_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.rockArena:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Small_Area_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.rocklands:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Small_Area_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.tarn:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Wilds_Nighttime_Ambience : AudioPackValue.Wilds_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.tavern:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.tower:
-                    valueBasedOnChunk = AudioPackValue.Climbing_Tower_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.town:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.townHall:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-                case Alta.FriendLocation.ChunkRegion.tutorial:
-                    valueBasedOnChunk = IsNight ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
-                    break;
-            }
-        }
-
-        public void Update() {
             Transform head = GetHead(Player.Current as Player, out PlayerController controller);
 
-            InWorld = head != null
+            bool inWorld = head != null
                 && !(controller is CustomizationPlayerController)
                 && !(controller is IMenuPlayerController);
 
-            if (!InWorld)
-                return;
+            if (inWorld != InWorld) {
+                InWorld = inWorld;
+                changed = true;
 
-            IsNight = GameTimeManager.IsNight;
-
-            if (Time.unscaledTime < nextPlayerCheck)
-                return;
-
-            nextPlayerCheck = Time.unscaledTime + 0.5f;
-
-            NearestPlayerDistance = FindNearestPlayer(head.position);
-
-            // A little slack on the way out so walking along the edge does not flip it back and forth.
-            float near = Settings.NearPlayerDistance.Value;
-
-            if (IsAwayFromPlayers && NearestPlayerDistance < near) {
-                IsAwayFromPlayers = false;
+                // Just arrived: make sure area and time of day are current, in case an event was missed.
+                if (inWorld) {
+                    IsNight = GameTimeManager.IsNight;
+                    chunk = getChunk();
+                    UpdatePack(raise: false);
+                }
             }
-            else if (!IsAwayFromPlayers && NearestPlayerDistance > near * 1.2f + 2f) {
-                IsAwayFromPlayers = true;
+
+            if (InWorld && Time.unscaledTime >= nextPlayerCheck) {
+                nextPlayerCheck = Time.unscaledTime + PlayerCheckSeconds;
+                NearestPlayerDistance = FindNearestPlayer(head.position);
+
+                // A little slack on the way out so walking along the edge does not flip it back and forth.
+                float near = Settings.NearPlayerDistance.Value;
+                bool away = IsAwayFromPlayers
+                    ? NearestPlayerDistance >= near
+                    : NearestPlayerDistance > near * 1.2f + 2f;
+
+                if (away != IsAwayFromPlayers) {
+                    IsAwayFromPlayers = away;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+                Changed?.Invoke();
+        }
+
+        private void NightChanged(bool isNight) {
+            IsNight = isNight;
+            UpdatePack();
+        }
+
+        private void ChunkChanged(LocationChunk newChunk) {
+            chunk = newChunk;
+            UpdatePack();
+        }
+
+        // Moving between areas that share a pack (town -> tavern) does not count as a change.
+        private void UpdatePack(bool raise = true) {
+            AudioPackValue? pack = PackFor(chunk, IsNight);
+
+            // Areas without a pack keep whatever was playing before.
+            if (pack == null || (HasPack && pack.Value == valueBasedOnChunk))
+                return;
+
+            valueBasedOnChunk = pack.Value;
+            HasPack = true;
+
+            if (raise)
+                Changed?.Invoke();
+        }
+
+        private static AudioPackValue? PackFor(LocationChunk chunk, bool night) {
+            if (chunk == null)
+                return null;
+
+            switch (chunk.ChunkRegion) {
+                case ChunkRegion.caves:
+                    return AudioPackValue.Caves_Ambience;
+
+                case ChunkRegion.tower:
+                    return AudioPackValue.Climbing_Tower_Ambience;
+
+                case ChunkRegion.archersRefuge:
+                case ChunkRegion.blacksmithBuilding:
+                case ChunkRegion.carpentryHouse:
+                case ChunkRegion.craftingHouse:
+                case ChunkRegion.tavern:
+                case ChunkRegion.town:
+                case ChunkRegion.townHall:
+                case ChunkRegion.tutorial:
+                    return night ? AudioPackValue.Town_Nighttime_Ambience : AudioPackValue.Town_Daytime_Ambience;
+
+                case ChunkRegion.cliffs:
+                case ChunkRegion.fields:
+                case ChunkRegion.glades:
+                case ChunkRegion.tarn:
+                    return night ? AudioPackValue.Wilds_Nighttime_Ambience : AudioPackValue.Wilds_Daytime_Ambience;
+
+                case ChunkRegion.mountainPass:
+                case ChunkRegion.pond:
+                case ChunkRegion.rockArena:
+                case ChunkRegion.rocklands:
+                    return night ? AudioPackValue.Small_Area_Nighttime_Ambience : AudioPackValue.Small_Area_Daytime_Ambience;
+
+                default:
+                    return null;
             }
         }
 
@@ -151,6 +183,19 @@ namespace Audible {
                 // Some controllers (bots, players mid-respawn) throw instead of returning no head.
                 return null;
             }
+        }
+
+        public void Dispose() {
+            GameTimeManager.NightChanged -= NightChanged;
+
+            try {
+                unsubscribeChunks();
+            }
+            catch {
+                // The player rig may already be torn down.
+            }
+
+            Changed = null;
         }
     }
 }

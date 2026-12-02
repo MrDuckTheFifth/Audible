@@ -20,6 +20,7 @@ namespace Audible {
         public readonly string AwayFromPlayers;
 
         public Dictionary<AudioPackSettings, List<string>> AllClips = new Dictionary<AudioPackSettings, List<string>>();
+        private List<string> awayAndRegular = new List<string>();
 
         public AudioPack(string name, string audibleFolder) {
             Name = name;
@@ -41,14 +42,16 @@ namespace Audible {
                 [AudioPackSettings.None] = AudioLoader.FindAudioFiles(Folder),
                 [AudioPackSettings.AwayFromPlayers] = AudioLoader.FindAudioFiles(AwayFromPlayers),
             };
+
+            // Built once so GetClips hands back the same list each time and the manager can tell nothing changed.
+            awayAndRegular = AllClips[AudioPackSettings.AwayFromPlayers].Concat(AllClips[AudioPackSettings.None]).ToList();
         }
 
         public List<string> GetClips(bool awayFromPlayers) {
             List<string> away = AllClips[AudioPackSettings.AwayFromPlayers];
 
             if (awayFromPlayers && away.Count > 0)
-                // get both
-                return away.Concat(AllClips[AudioPackSettings.None]).ToList();
+                return Settings.IncludeRegularPacksWhenAway.Value ? awayAndRegular : away;
 
             return AllClips[AudioPackSettings.None];
         }

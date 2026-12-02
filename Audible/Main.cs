@@ -1,9 +1,8 @@
 using Alta.Networking.Scripts.Player;
 using Alta.Utilities;
-using HarmonyLib;
 using MelonLoader;
 
-[assembly: MelonInfo(typeof(Audible.Main), "Audible", "1.0.0", "MrDuckTheFifth")]
+[assembly: MelonInfo(typeof(Audible.Main), "Audible", "1.2.0", "MrDuckTheFifth")]
 [assembly: MelonGame("Alta", "A Township Tale")]
 
 namespace Audible {
@@ -25,6 +24,11 @@ namespace Audible {
 
         private void PlayerRemoved(Player player) {
             if (Player.Current == player) {
+                AudioManager?.Dispose();
+
+                // create whole new audio manager.
+                AudioManager = null;
+
                 playerInitialized = false;
             }
         }
